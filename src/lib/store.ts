@@ -1,152 +1,63 @@
-import { writable, derived, get } from 'svelte/store';
-import type { Item, List } from './types';
-import { rankItems, generateComparisons } from './ranking';
+import { writable } from 'svelte/store';
 import { browser } from '$app/environment';
+import type { List } from './types';
+import * as ops from './lists';
 
 const STORAGE_KEY = 'tierduel-lists';
 
-function loadLists(): List[] {
+function readStorage(): List[] {
 	if (!browser) return [];
-	const stored = localStorage.getItem(STORAGE_KEY);
-	if (!stored) return [];
 	try {
-		return JSON.parse(stored);
+		const raw = localStorage.getItem(STORAGE_KEY);
+		return raw ? ops.sanitizeLists(JSON.parse(raw)) : [];
 	} catch (e) {
-		console.error('Failed to parse lists from localStorage', e);
+		console.error('Failed to load lists from localStorage', e);
 		return [];
 	}
 }
 
-function saveLists(lists: List[]) {
-	if (!browser) return;
-	localStorage.setItem(STORAGE_KEY, JSON.stringify(lists));
+function writeStorage(lists: List[]) {
+	try {
+		const json = JSON.stringify(lists);
+		if (localStorage.getItem(STORAGE_KEY) !== json) localStorage.setItem(STORAGE_KEY, json);
+	} catch (e) {
+		console.error('Failed to save lists to localStorage', e);
+	}
 }
 
+/** All tier lists, autosaved to localStorage and kept in sync across open tabs. */
 function createListsStore() {
-	const initialLists = loadLists();
-	const { subscribe, set, update } = writable<List[]>(initialLists);
+	const store = writable<List[]>(readStorage());
 
-	// Persist changes
-	subscribe(value => {
-		saveLists(value);
-	});
+	if (browser) {
+		store.subscribe(writeStorage);
+		window.addEventListener('storage', (e) => {
+			if (e.key === STORAGE_KEY) store.set(readStorage());
+		});
+	}
+
+	const update = (id: string, fn: (list: List) => List) =>
+		store.update((lists) => lists.map((list) => (list.id === id ? fn(list) : list)));
 
 	return {
-		subscribe,
-		createList: (name: string) => {
-			const newList: List = {
-				id: crypto.randomUUID(),
-				name: name.trim() || 'Untitled List',
-				items: [],
-				lastUpdated: Date.now()
-			};
-			update(lists => [newList, ...lists]);
-			return newList.id;
+		subscribe: store.subscribe,
+		create(name: string): string {
+			const list = ops.createList(name);
+			store.update((lists) => [list, ...lists]);
+			return list.id;
 		},
-		renameList: (id: string, name: string) => {
-			update(lists => lists.map(l => l.id === id ? { ...l, name: name.trim(), lastUpdated: Date.now() } : l));
-		},
-		deleteList: (id: string) => {
-			update(lists => lists.filter(l => l.id !== id));
-		},
-		updateItems: (listId: string, items: Item[]) => {
-			update(lists => lists.map(l => l.id === listId ? { ...l, items, lastUpdated: Date.now() } : l));
-		}
+		rename: (id: string, name: string) => update(id, (l) => ops.renameList(l, name)),
+		remove: (id: string) => store.update((lists) => lists.filter((l) => l.id !== id)),
+		addItems: (id: string, names: string[]) => update(id, (l) => ops.addItems(l, names)),
+		renameItem: (id: string, itemId: string, name: string) =>
+			update(id, (l) => ops.renameItem(l, itemId, name)),
+		deleteItem: (id: string, itemId: string) => update(id, (l) => ops.deleteItem(l, itemId)),
+		recordResult: (id: string, winnerId: string, loserId: string) =>
+			update(id, (l) => ops.recordResult(l, winnerId, loserId)),
+		clearResult: (id: string, aId: string, bId: string) =>
+			update(id, (l) => ops.clearResult(l, aId, bId)),
+		resetResults: (id: string) => update(id, ops.resetResults)
 	};
 }
 
 export const lists = createListsStore();
-export const activeListId = writable<string | null>(null);
-
-export const activeList = derived(
-	[lists, activeListId],
-	([$lists, $activeListId]) => $lists.find(l => l.id === $activeListId) || null
-);
-
-export const items = {
-	subscribe: derived(activeList, $list => $list?.items || []).subscribe,
-	addItem: (name: string) => {
-		const $activeListId = get(activeListId);
-		if (!$activeListId) return;
-		const $activeList = get(activeList);
-		if (!$activeList) return;
-
-		const newItem: Item = {
-			id: crypto.randomUUID(),
-			name: name.trim(),
-			wins: 0,
-			losses: 0,
-			comparisons: {}
-		};
-		lists.updateItems($activeListId, [...$activeList.items, newItem]);
-	},
-	editItem: (id: string, name: string) => {
-		const $activeListId = get(activeListId);
-		if (!$activeListId) return;
-		const $activeList = get(activeList);
-		if (!$activeList) return;
-
-		const newItems = $activeList.items.map(item => 
-			item.id === id ? { ...item, name: name.trim() } : item
-		);
-		lists.updateItems($activeListId, newItems);
-	},
-	deleteItem: (id: string) => {
-		const $activeListId = get(activeListId);
-		if (!$activeListId) return;
-		const $activeList = get(activeList);
-		if (!$activeList) return;
-
-		const filtered = $activeList.items.filter(item => item.id !== id);
-		const newItems = filtered.map(item => {
-			const comparisons = { ...item.comparisons };
-			delete comparisons[id];
-			const wins = Object.values(comparisons).filter(r => r === 'win').length;
-			const losses = Object.values(comparisons).filter(r => r === 'loss').length;
-			return { ...item, comparisons, wins, losses };
-		});
-		lists.updateItems($activeListId, newItems);
-	},
-	recordComparison: (winnerId: string, loserId: string) => {
-		const $activeListId = get(activeListId);
-		if (!$activeListId) return;
-		const $activeList = get(activeList);
-		if (!$activeList) return;
-
-		const newItems = $activeList.items.map(item => {
-			if (item.id === winnerId) {
-				return {
-					...item,
-					wins: item.wins + 1,
-					comparisons: { ...item.comparisons, [loserId]: 'win' }
-				};
-			} else if (item.id === loserId) {
-				return {
-					...item,
-					losses: item.losses + 1,
-					comparisons: { ...item.comparisons, [winnerId]: 'loss' }
-				};
-			}
-			return item;
-		});
-		lists.updateItems($activeListId, newItems);
-	},
-	resetComparisons: () => {
-		const $activeListId = get(activeListId);
-		if (!$activeListId) return;
-		const $activeList = get(activeList);
-		if (!$activeList) return;
-
-		const resetItems = $activeList.items.map(item => ({
-			...item,
-			wins: 0,
-			losses: 0,
-			comparisons: {}
-		}));
-		lists.updateItems($activeListId, resetItems);
-	}
-};
-
-export const rankedItems = derived(activeList, $list => $list ? rankItems($list.items) : []);
-
-export const pendingComparisons = derived(activeList, $list => $list ? generateComparisons($list.items) : []);
